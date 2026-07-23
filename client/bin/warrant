@@ -1401,6 +1401,19 @@ cmd_merge() {
         exit 1
     fi
 
+    # Refuse stale topic branches before git merge can mutate the protected branch.
+    if ! git merge-base --is-ancestor HEAD "$branch"; then
+        local protected_head
+        protected_head=$(git rev-parse --short HEAD)
+        echo "Error: Branch '$branch' has a stale base." >&2
+        echo "It does not contain current $protected HEAD ($protected_head)." >&2
+        echo "Update the topic branch, then retry:" >&2
+        echo "  git checkout $branch" >&2
+        echo "  git rebase $protected    # or: git merge $protected" >&2
+        echo "  git checkout $protected && warrant merge $branch" >&2
+        exit 1
+    fi
+
     # Extract task ID from branch name (task/W-42-slug)
     local prefix="${WARRANT_PREFIX:-}"
     local task_id=""
