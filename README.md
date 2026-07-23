@@ -235,7 +235,40 @@ git checkout main
 warrant merge task/PRJ-42-fix-the-thing
 ```
 
-`warrant merge` does everything: verifies commits, merges `--no-ff`, marks the task done, records to the hash chain, deletes the branch.
+`warrant merge` does everything: verifies the topic contains the current protected-branch HEAD, verifies commits, merges `--no-ff`, marks the task done, records to the hash chain, and deletes the branch.
+
+#### Fresh-base safety
+
+Before it invokes `git merge`, `warrant merge` requires the current protected-branch
+HEAD to be an ancestor of the topic branch. This prevents a branch created from an
+old snapshot from silently restoring files or lines that newer work removed.
+
+If the command reports a stale base, incorporate the protected branch and retry:
+
+```bash
+git checkout task/PRJ-42-fix-the-thing
+git rebase main                  # or: git merge main
+git checkout main
+warrant merge task/PRJ-42-fix-the-thing
+```
+
+Resolve and review any conflicts while updating the topic branch. The rejected
+`warrant merge` itself does not change HEAD, the index, or the worktree.
+
+#### Recovering from a historical stale merge
+
+If a stale merge landed before this guard existed, restore each clobbered path
+from the merge commit's first parent (the protected branch as it existed just
+before the merge), review the restoration, and commit it under a warrant:
+
+```bash
+git checkout <clobbering-merge>^1 -- path/to/affected-file
+git diff --cached
+git commit -m "PRJ-99: restore files clobbered by stale merge"
+```
+
+Use path-level restoration so intentional, unrelated changes from the merge are
+preserved. If only part of a file was clobbered, restore or stage it interactively.
 
 ### Enforcement
 
