@@ -330,6 +330,21 @@ ${intent:-No intent specified.}
 EOF
     fi
 
+    if [[ -n "$criteria" ]]; then
+        # The heading matters, not just the text. The relationship graph counts
+        # a task as having a stated measure of done only when an
+        # "## Acceptance Criteria" heading is present, and only when the content
+        # is not the intent restated (ABS-1742). Writing it here means the
+        # measure is one flag away instead of a manual edit nobody makes: of the
+        # seven tasks created while building the graph, zero had one.
+        cat >> "$file" << EOF
+
+## Acceptance Criteria
+
+${criteria}
+EOF
+    fi
+
     if [[ -n "$decision" ]]; then
         cat >> "$file" << EOF
 
@@ -387,19 +402,20 @@ cmd_task() {
         create)
             if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ]]; then
                 cat <<HELP
-Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]
+Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]
 HELP
                 exit 0
             fi
-            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]}"
+            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]}"
             shift
-            local intent="" priority="" labels="" decision="" project="${WARRANT_PROJECT:-}"
+            local intent="" priority="" labels="" decision="" criteria="" project="${WARRANT_PROJECT:-}"
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --intent) intent="$2"; shift 2 ;;
                     --priority) priority="$2"; shift 2 ;;
                     --labels) labels="$2"; shift 2 ;;
                     --decision) decision="$2"; shift 2 ;;
+                    --criteria) criteria="$2"; shift 2 ;;
                     --project) project="$2"; shift 2 ;;
                     *) echo "Unknown option: $1" >&2; exit 1 ;;
                 esac
@@ -622,7 +638,7 @@ HELP
 Usage: warrant task <command> [args]
 
 Commands:
-  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]
+  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]
   get TASK-ID
   list [--status S] [--label L]
   start TASK-ID          (open > in_progress, creates branch)
