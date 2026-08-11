@@ -45,6 +45,15 @@ load_config() {
             BACKLOG_MODE=true
         fi
         WARRANT_PREFIX=$(grep "^prefix:" "$config_file" | sed 's/prefix: *//' | tr -d "'\"")
+        # Optional: the project this repo's work belongs to, named with the id
+        # used in the strategy hierarchy (programs.yaml), NOT the warrant
+        # server's project namespace. The two differ: aurora-assistant's
+        # server project is "aurora" while its strategy id is
+        # "aurora-assistant", and server-infrastructure has a server project
+        # but no strategy id at all. Written into new task frontmatter so the
+        # relationship graph can join a task to its project; left unset means
+        # unset, never guessed (ADR-014).
+        WARRANT_PROJECT=$(grep "^project:" "$config_file" 2>/dev/null | sed 's/project: *//' | tr -d "'\"" || true)
         # Read tasks_dir
         local td
         td=$(grep "^tasks_dir:" "$config_file" 2>/dev/null | sed 's/tasks_dir: *//' | tr -d "'\"" || true)
@@ -269,6 +278,13 @@ write_task_file() {
         echo "  The allocated ID collides with an existing task (server counter drift?)." >&2
         return 1
     fi
+    # Built here rather than inline: $'\n' is not expanded inside a heredoc,
+    # so an inline ${project:+...} emitted the escape literally.
+    local project_line=""
+    if [[ -n "${project:-}" ]]; then
+        project_line=$'\n'"project: ${project}"
+    fi
+
     if [[ "$BACKLOG_MODE" == true ]]; then
         local title_yaml
         title_yaml=$(printf '%s' "$title" | sed 's/"/\\"/g')
@@ -287,7 +303,7 @@ assignee: []
 created_date: '$(date -u '+%Y-%m-%d %H:%M')'
 ${labels_section}
 dependencies: []
-priority: ${priority:-medium}
+priority: ${priority:-medium}${project_line}
 ---
 
 ## Description
@@ -305,7 +321,7 @@ status: open
 priority: ${priority:-medium}
 labels: ${labels_yaml}
 created_by: $(whoami)
-created_at: '${now}'
+created_at: '${now}'${project_line}
 ---
 
 ## Intent
@@ -371,19 +387,20 @@ cmd_task() {
         create)
             if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ]]; then
                 cat <<HELP
-Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]
+Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]
 HELP
                 exit 0
             fi
-            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]}"
+            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]}"
             shift
-            local intent="" priority="" labels="" decision=""
+            local intent="" priority="" labels="" decision="" project="${WARRANT_PROJECT:-}"
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --intent) intent="$2"; shift 2 ;;
                     --priority) priority="$2"; shift 2 ;;
                     --labels) labels="$2"; shift 2 ;;
                     --decision) decision="$2"; shift 2 ;;
+                    --project) project="$2"; shift 2 ;;
                     *) echo "Unknown option: $1" >&2; exit 1 ;;
                 esac
             done
@@ -605,7 +622,7 @@ HELP
 Usage: warrant task <command> [args]
 
 Commands:
-  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]
+  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--project ID]
   get TASK-ID
   list [--status S] [--label L]
   start TASK-ID          (open > in_progress, creates branch)
