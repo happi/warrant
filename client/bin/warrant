@@ -733,6 +733,65 @@ cmd_lease() {
     esac
 }
 
+cmd_hooks() {
+    # Git does not clone hooks, so every fresh clone starts with none and the
+    # commit-msg check that validates a cited task exists is simply absent.
+    # That is how a commit citing ABS-1778, a task that was never allocated,
+    # reached a remote: the work happened in a clone, and the clone had no
+    # hooks. Format and existence were both unchecked because nothing was
+    # installed to check them.
+    local action="${1:-install}"
+    local src="${WARRANT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/hooks"
+    local dst
+    dst="$(git rev-parse --git-path hooks 2>/dev/null)"
+
+    if [[ -z "$dst" || ! -d "$src" ]]; then
+        echo "Error: not in a git repo, or hook templates missing at $src" >&2
+        return 1
+    fi
+
+    case "$action" in
+        install)
+            local n=0 skipped=0
+            mkdir -p "$dst"
+            for h in "$src"/*; do
+                local name; name="$(basename "$h")"
+                if [[ -e "$dst/$name" ]] && ! cmp -s "$h" "$dst/$name"; then
+                    echo "  differs, not overwritten: $name (use --force)" >&2
+                    skipped=$((skipped+1))
+                    continue
+                fi
+                cp "$h" "$dst/$name" && chmod +x "$dst/$name" && n=$((n+1))
+            done
+            echo "installed $n hook(s) into $dst${skipped:+, $skipped left alone}"
+            ;;
+        --force|force)
+            local n=0
+            mkdir -p "$dst"
+            for h in "$src"/*; do
+                cp "$h" "$dst/$(basename "$h")" && chmod +x "$dst/$(basename "$h")" && n=$((n+1))
+            done
+            echo "installed $n hook(s) into $dst (forced)"
+            ;;
+        check)
+            local missing=0
+            for h in "$src"/*; do
+                local name; name="$(basename "$h")"
+                if [[ ! -e "$dst/$name" ]]; then
+                    echo "  MISSING: $name"; missing=$((missing+1))
+                elif ! cmp -s "$h" "$dst/$name"; then
+                    echo "  STALE:   $name"; missing=$((missing+1))
+                fi
+            done
+            if [[ $missing -eq 0 ]]; then echo "hooks up to date"; else return 1; fi
+            ;;
+        *)
+            echo "Usage: warrant hooks [install|--force|check]" >&2
+            return 1
+            ;;
+    esac
+}
+
 cmd_init() {
     local backlog_mode=false
     local prefix=""
@@ -1559,6 +1618,7 @@ case "${1:-help}" in
     record)  shift; cmd_record "$@" ;;
     verify)  shift; cmd_verify "$@" ;;
     init)    shift; cmd_init "$@" ;;
+    hooks)   shift; cmd_hooks "$@" ;;
     board)   shift; cmd_board "$@" ;;
     setup-github)  shift; cmd_setup_github "$@" ;;
     setup-webhook) shift; cmd_setup_webhook "$@" ;;
