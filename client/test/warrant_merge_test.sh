@@ -101,6 +101,62 @@ test_stale_topic_is_rejected_without_mutation() {
     echo "ok - stale topic branch is rejected without mutation"
 }
 
+test_required_gate_passes_against_assembled_tree() {
+    local repo
+    repo="$(new_fixture gate-pass)"
+    printf '%s\n' 'required_gate: ./required-gate.sh' >> "$repo/.warrant/config.yaml"
+    printf '%s\n' '#!/usr/bin/env bash' 'test "$(cat feature.txt)" = "gated feature"' \
+        > "$repo/required-gate.sh"
+    chmod +x "$repo/required-gate.sh"
+    git -C "$repo" add .warrant/config.yaml required-gate.sh
+    git -C "$repo" commit -q -m "W-1: configure required gate"
+
+    git -C "$repo" checkout -q -b task/W-42-gated
+    echo "gated feature" > "$repo/feature.txt"
+    git -C "$repo" add feature.txt
+    git -C "$repo" commit -q -m "W-42: add gated feature"
+    git -C "$repo" checkout -q main
+
+    (cd "$repo" && "$WARRANT_BIN" merge task/W-42-gated >/dev/null) || \
+        fail "passing repository gate should allow merge"
+    [[ -f "$repo/feature.txt" ]] || fail "validated feature was not merged"
+    echo "ok - required gate validates the assembled merge tree"
+}
+
+test_required_gate_failure_aborts_without_mutation() {
+    local repo
+    repo="$(new_fixture gate-fail)"
+    printf '%s\n' 'required_gate: ./required-gate.sh' >> "$repo/.warrant/config.yaml"
+    printf '%s\n' '#!/usr/bin/env bash' 'exit 23' > "$repo/required-gate.sh"
+    chmod +x "$repo/required-gate.sh"
+    git -C "$repo" add .warrant/config.yaml required-gate.sh
+    git -C "$repo" commit -q -m "W-1: configure failing gate"
+
+    git -C "$repo" checkout -q -b task/W-42-rejected
+    echo "must not land" > "$repo/feature.txt"
+    git -C "$repo" add feature.txt
+    git -C "$repo" commit -q -m "W-42: add rejected feature"
+    git -C "$repo" checkout -q main
+
+    local head_before output status
+    head_before="$(git -C "$repo" rev-parse HEAD)"
+    set +e
+    output="$(cd "$repo" && "$WARRANT_BIN" merge task/W-42-rejected 2>&1)"
+    status=$?
+    set -e
+
+    [[ "$status" -ne 0 ]] || fail "failing repository gate should reject merge"
+    assert_contains "$output" "Required repository gate failed"
+    [[ "$(git -C "$repo" rev-parse HEAD)" == "$head_before" ]] || \
+        fail "failed gate changed protected branch HEAD"
+    [[ ! -e "$repo/.git/MERGE_HEAD" ]] || fail "failed gate left merge state behind"
+    [[ ! -e "$repo/feature.txt" ]] || fail "failed gate left topic content in worktree"
+    [[ -z "$(git -C "$repo" status --short)" ]] || fail "failed gate dirtied worktree"
+    echo "ok - failed required gate aborts without mutation"
+}
+
 test_fresh_topic_merges
 test_stale_topic_is_rejected_without_mutation
-echo "2 tests passed"
+test_required_gate_passes_against_assembled_tree
+test_required_gate_failure_aborts_without_mutation
+echo "4 tests passed"
