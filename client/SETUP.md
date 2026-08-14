@@ -35,6 +35,11 @@ prefix: PRJ
 tasks_dir: .warrant/tasks
 protected_branch: main
 
+# Optional fail-closed command. `warrant merge` runs it against the assembled
+# merge tree before committing, and the pre-push hook reruns it for protected
+# branch pushes.
+required_gate: ./scripts/ci-required.sh
+
 # Server (optional — enables ID allocation, CAS, leases, hash chain)
 # server:
 #   url: http://localhost:8090

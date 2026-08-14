@@ -1384,6 +1384,7 @@ cmd_merge() {
 
     # Must be on the protected branch
     local protected="main"
+    local required_gate=""
     if [[ -n "${WARRANT_DIR:-}" ]]; then
         local config_file="${WARRANT_DIR}/config.yaml"
         [[ -f "$config_file" ]] || config_file="${WARRANT_DIR}/config.yml"
@@ -1391,6 +1392,7 @@ cmd_merge() {
             local pb
             pb=$(grep "^protected_branch:" "$config_file" 2>/dev/null | sed 's/protected_branch: *//' | tr -d "'\"" || true)
             if [[ -n "$pb" ]]; then protected="$pb"; fi
+            required_gate=$(grep "^required_gate:" "$config_file" 2>/dev/null | sed 's/required_gate: *//' | sed "s/^['\"]//;s/['\"]$//" || true)
         fi
     fi
     local current_branch
@@ -1462,9 +1464,26 @@ cmd_merge() {
         msg="${task_id}: ${title}"
     fi
 
-    # Merge --no-ff (the only way code should reach the protected branch)
-    if ! git merge --no-ff -m "$msg" "$branch"; then
+    # Assemble the exact merge tree without committing it. A repository-owned
+    # gate, when configured, validates that tree before protected history can
+    # advance. Failure aborts the merge and leaves HEAD unchanged.
+    if ! git merge --no-ff --no-commit "$branch"; then
         echo "Error: Merge failed. Resolve conflicts and run warrant merge again." >&2
+        exit 1
+    fi
+
+    if [[ -n "$required_gate" ]]; then
+        echo "Running required repository gate: $required_gate"
+        if ! bash -lc "$required_gate"; then
+            git merge --abort >/dev/null 2>&1 || true
+            echo "Error: Required repository gate failed; merge aborted." >&2
+            exit 1
+        fi
+    fi
+
+    if ! git commit -m "$msg"; then
+        git merge --abort >/dev/null 2>&1 || true
+        echo "Error: Could not commit the validated merge; merge aborted." >&2
         exit 1
     fi
     echo ""

@@ -12,6 +12,7 @@ PATTERN='[A-Z]{1,10}-[0-9]+'
 
 # Detect protected branch from config
 PROTECTED="main"
+REQUIRED_GATE=""
 DIR="$PWD"
 while [[ "$DIR" != "/" ]]; do
     for cfg in "$DIR/.warrant/config.yaml" "$DIR/.warrant/config.yml" \
@@ -19,6 +20,7 @@ while [[ "$DIR" != "/" ]]; do
         if [[ -f "$cfg" ]]; then
             PB=$(grep "^protected_branch:" "$cfg" 2>/dev/null | sed 's/protected_branch: *//' | tr -d "'\"" || true)
             if [[ -n "$PB" ]]; then PROTECTED="$PB"; fi
+            REQUIRED_GATE=$(grep "^required_gate:" "$cfg" 2>/dev/null | sed 's/required_gate: *//' | sed "s/^['\"]//;s/['\"]$//" || true)
             break 2
         fi
     done
@@ -69,5 +71,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         fi
     fi
 done
+
+if [[ "$PUSHING_TO_PROTECTED" == true && -n "$REQUIRED_GATE" ]]; then
+    echo "Running required repository gate before push: $REQUIRED_GATE"
+    if ! bash -lc "$REQUIRED_GATE"; then
+        echo "BLOCKED: required repository gate failed." >&2
+        exit 1
+    fi
+fi
 
 exit 0
