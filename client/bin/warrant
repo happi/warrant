@@ -45,6 +45,15 @@ load_config() {
             BACKLOG_MODE=true
         fi
         WARRANT_PREFIX=$(grep "^prefix:" "$config_file" | sed 's/prefix: *//' | tr -d "'\"")
+        # Optional: the project this repo's work belongs to, named with the id
+        # used in the strategy hierarchy (programs.yaml), NOT the warrant
+        # server's project namespace. The two differ: aurora-assistant's
+        # server project is "aurora" while its strategy id is
+        # "aurora-assistant", and server-infrastructure has a server project
+        # but no strategy id at all. Written into new task frontmatter so the
+        # relationship graph can join a task to its project; left unset means
+        # unset, never guessed (ADR-014).
+        WARRANT_PROJECT=$(grep "^project:" "$config_file" 2>/dev/null | sed 's/project: *//' | tr -d "'\"" || true)
         # Read tasks_dir
         local td
         td=$(grep "^tasks_dir:" "$config_file" 2>/dev/null | sed 's/tasks_dir: *//' | tr -d "'\"" || true)
@@ -269,6 +278,13 @@ write_task_file() {
         echo "  The allocated ID collides with an existing task (server counter drift?)." >&2
         return 1
     fi
+    # Built here rather than inline: $'\n' is not expanded inside a heredoc,
+    # so an inline ${project:+...} emitted the escape literally.
+    local project_line=""
+    if [[ -n "${project:-}" ]]; then
+        project_line=$'\n'"project: ${project}"
+    fi
+
     if [[ "$BACKLOG_MODE" == true ]]; then
         local title_yaml
         title_yaml=$(printf '%s' "$title" | sed 's/"/\\"/g')
@@ -287,7 +303,7 @@ assignee: []
 created_date: '$(date -u '+%Y-%m-%d %H:%M')'
 ${labels_section}
 dependencies: []
-priority: ${priority:-medium}
+priority: ${priority:-medium}${project_line}
 ---
 
 ## Description
@@ -305,12 +321,27 @@ status: open
 priority: ${priority:-medium}
 labels: ${labels_yaml}
 created_by: $(whoami)
-created_at: '${now}'
+created_at: '${now}'${project_line}
 ---
 
 ## Intent
 
 ${intent:-No intent specified.}
+EOF
+    fi
+
+    if [[ -n "$criteria" ]]; then
+        # The heading matters, not just the text. The relationship graph counts
+        # a task as having a stated measure of done only when an
+        # "## Acceptance Criteria" heading is present, and only when the content
+        # is not the intent restated (ABS-1742). Writing it here means the
+        # measure is one flag away instead of a manual edit nobody makes: of the
+        # seven tasks created while building the graph, zero had one.
+        cat >> "$file" << EOF
+
+## Acceptance Criteria
+
+${criteria}
 EOF
     fi
 
@@ -371,19 +402,21 @@ cmd_task() {
         create)
             if [[ $# -eq 0 || "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ]]; then
                 cat <<HELP
-Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]
+Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]
 HELP
                 exit 0
             fi
-            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]}"
+            local title="${1:?Usage: warrant task create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]}"
             shift
-            local intent="" priority="" labels="" decision=""
+            local intent="" priority="" labels="" decision="" criteria="" project="${WARRANT_PROJECT:-}"
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --intent) intent="$2"; shift 2 ;;
                     --priority) priority="$2"; shift 2 ;;
                     --labels) labels="$2"; shift 2 ;;
                     --decision) decision="$2"; shift 2 ;;
+                    --criteria) criteria="$2"; shift 2 ;;
+                    --project) project="$2"; shift 2 ;;
                     *) echo "Unknown option: $1" >&2; exit 1 ;;
                 esac
             done
@@ -435,7 +468,22 @@ HELP
                 echo "  Refusing to fall back to local numbering, which causes ID collisions across worktrees." >&2
                 exit 1
             else
-                # No server configured at all — legitimate offline/serverless repo.
+                # No server configured. Local max+1 numbering only for a repo
+                # initialised with --local (config `local_ids: true`): it
+                # collides when two sessions create tasks in parallel.
+                if ! grep -qs "^local_ids: *true" "${WARRANT_DIR}/config.yaml" "${WARRANT_DIR}/config.yml"; then
+                    echo "Error: no warrant server is configured for this repository, so no ID can be" >&2
+                    echo "  allocated. Add a server block to ${WARRANT_DIR:-.warrant}/config.yaml:" >&2
+                    echo "    server:" >&2
+                    echo "      url: <server url>" >&2
+                    echo "      org: <org>" >&2
+                    echo "      project: <project>" >&2
+                    echo "      token_env: WARRANT_TOKEN" >&2
+                    echo "  Before the first server ID, sync the server counter to the highest local ID:" >&2
+                    echo "    POST <server url>/api/id/sync {\"prefix\":\"${WARRANT_PREFIX}\",\"value\":<max>}" >&2
+                    echo "  Or add 'local_ids: true' to keep local numbering (collision-prone)." >&2
+                    exit 1
+                fi
                 local max=0
                 for f in "${TASKS_DIR}"/*.md; do
                     [[ -f "$f" ]] || continue
@@ -605,7 +653,7 @@ HELP
 Usage: warrant task <command> [args]
 
 Commands:
-  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT]
+  create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]
   get TASK-ID
   list [--status S] [--label L]
   start TASK-ID          (open > in_progress, creates branch)
@@ -700,16 +748,143 @@ cmd_lease() {
     esac
 }
 
+cmd_hooks() {
+    # Git does not clone hooks, so every fresh clone starts with none and the
+    # commit-msg check that validates a cited task exists is simply absent.
+    # That is how a commit citing ABS-1778, a task that was never allocated,
+    # reached a remote: the work happened in a clone, and the clone had no
+    # hooks. Format and existence were both unchecked because nothing was
+    # installed to check them.
+    local action="${1:-install}"
+    local src="${WARRANT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/hooks"
+    local dst
+    dst="$(git rev-parse --git-path hooks 2>/dev/null)"
+
+    if [[ -z "$dst" || ! -d "$src" ]]; then
+        echo "Error: not in a git repo, or hook templates missing at $src" >&2
+        return 1
+    fi
+
+    case "$action" in
+        install)
+            local n=0 skipped=0
+            mkdir -p "$dst"
+            for h in "$src"/*; do
+                local name; name="$(basename "$h")"
+                if [[ -e "$dst/$name" ]] && ! cmp -s "$h" "$dst/$name"; then
+                    echo "  differs, not overwritten: $name (use --force)" >&2
+                    skipped=$((skipped+1))
+                    continue
+                fi
+                cp "$h" "$dst/$name" && chmod +x "$dst/$name" && n=$((n+1))
+            done
+            echo "installed $n hook(s) into $dst${skipped:+, $skipped left alone}"
+            ;;
+        --force|force)
+            local n=0
+            mkdir -p "$dst"
+            for h in "$src"/*; do
+                cp "$h" "$dst/$(basename "$h")" && chmod +x "$dst/$(basename "$h")" && n=$((n+1))
+            done
+            echo "installed $n hook(s) into $dst (forced)"
+            ;;
+        check)
+            local missing=0
+            for h in "$src"/*; do
+                local name; name="$(basename "$h")"
+                if [[ ! -e "$dst/$name" ]]; then
+                    echo "  MISSING: $name"; missing=$((missing+1))
+                elif ! cmp -s "$h" "$dst/$name"; then
+                    echo "  STALE:   $name"; missing=$((missing+1))
+                fi
+            done
+            if [[ $missing -eq 0 ]]; then echo "hooks up to date"; else return 1; fi
+            ;;
+        *)
+            echo "Usage: warrant hooks [install|--force|check]" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Server block for a new config. Task IDs come from a warrant server: local
+# max+1 numbering collides as soon as two sessions or worktrees create tasks
+# in parallel (two different STL-28 tasks on 2026-12-07). The server comes
+# from --server/--org, else WARRANT_DEFAULT_URL/WARRANT_DEFAULT_ORG, else
+# ${XDG_CONFIG_HOME:-~/.config}/warrant/server (lines url=... and org=...).
+init_server_block() {
+    local url="$1" org="$2" project="$3"
+    if [[ -n "$url" ]]; then
+        printf '%s\n' \
+            "# Task IDs come from this server; the client refuses to number locally" \
+            "# while a server is configured." \
+            "server:" \
+            "  url: ${url}" \
+            "  org: ${org}" \
+            "  project: ${project}" \
+            "  token_env: WARRANT_TOKEN"
+    else
+        printf '%s\n' \
+            "# No server: IDs are numbered locally (warrant init --local). Two sessions" \
+            "# creating tasks at the same time can pick the same ID." \
+            "local_ids: true"
+    fi
+}
+
 cmd_init() {
     local backlog_mode=false
-    local prefix=""
+    local prefix="" server_url="" server_org="" server_project="" local_ids=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            -h|--help|help)
+                cat <<'HELP'
+Usage: warrant init [PREFIX] [--backlog] [--server URL] [--org ORG] [--project NAME] [--local]
+
+Creates .warrant/ (or backlog/ with --backlog) and its config.yaml. Task IDs
+come from a warrant server: --server/--org, or WARRANT_DEFAULT_URL and
+WARRANT_DEFAULT_ORG, or ${XDG_CONFIG_HOME:-~/.config}/warrant/server with
+lines url=... and org=... The project defaults to the repository directory's
+name. Without a server, init refuses unless --local is given (local
+numbering, which collides when two sessions create tasks in parallel).
+HELP
+                return 0 ;;
             --backlog) backlog_mode=true; shift ;;
+            --server) server_url="${2:?--server needs a URL}"; shift 2 ;;
+            --org) server_org="${2:?--org needs a name}"; shift 2 ;;
+            --project) server_project="${2:?--project needs a name}"; shift 2 ;;
+            --local) local_ids=true; shift ;;
+            -*) echo "Unknown option: $1 (see warrant init --help)" >&2; return 2 ;;
             *) prefix="$1"; shift ;;
         esac
     done
+
+    local defaults="${XDG_CONFIG_HOME:-$HOME/.config}/warrant/server"
+    if [[ "$local_ids" != true ]]; then
+        if [[ -z "$server_url" ]]; then
+            server_url="${WARRANT_DEFAULT_URL:-}"
+            if [[ -z "$server_url" && -r "$defaults" ]]; then
+                server_url="$(sed -n 's/^url=//p' "$defaults" | head -1)"
+            fi
+        fi
+        if [[ -z "$server_org" ]]; then
+            server_org="${WARRANT_DEFAULT_ORG:-}"
+            if [[ -z "$server_org" && -r "$defaults" ]]; then
+                server_org="$(sed -n 's/^org=//p' "$defaults" | head -1)"
+            fi
+        fi
+        if [[ -z "$server_url" || -z "$server_org" ]]; then
+            echo "Error: no warrant server for ID allocation. Give --server URL --org ORG, set" >&2
+            echo "  WARRANT_DEFAULT_URL and WARRANT_DEFAULT_ORG, or write $defaults." >&2
+            echo "  Use --local only for a repository that will never have parallel writers." >&2
+            return 1
+        fi
+        if [[ -z "$server_project" ]]; then
+            server_project="$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)" | tr '[:upper:]' '[:lower:]')"
+        fi
+    else
+        server_url=""
+    fi
 
     if [[ "$backlog_mode" == true ]]; then
         # Backlog mode: use backlog/ directory
@@ -729,12 +904,7 @@ completed_dir: backlog/completed
 filename_format: title
 protected_branch: main
 
-# Server (optional - enables ID allocation, CAS, leases, hash chain)
-# server:
-#   url: http://localhost:8090
-#   org: myorg
-#   project: myproject
-#   token_env: WARRANT_TOKEN
+$(init_server_block "$server_url" "$server_org" "$server_project")
 EOF
             echo "Created backlog/config.yaml (prefix: $prefix, backlog mode)"
         fi
@@ -762,12 +932,7 @@ prefix: ${prefix}
 tasks_dir: .warrant/tasks
 protected_branch: main
 
-# Server (optional - enables ID allocation, CAS, leases, hash chain)
-# server:
-#   url: http://localhost:8090
-#   org: myorg
-#   project: myproject
-#   token_env: WARRANT_TOKEN
+$(init_server_block "$server_url" "$server_org" "$server_project")
 EOF
             echo "Created .warrant/config.yaml (prefix: $prefix)"
         fi
@@ -1545,6 +1710,7 @@ case "${1:-help}" in
     record)  shift; cmd_record "$@" ;;
     verify)  shift; cmd_verify "$@" ;;
     init)    shift; cmd_init "$@" ;;
+    hooks)   shift; cmd_hooks "$@" ;;
     board)   shift; cmd_board "$@" ;;
     setup-github)  shift; cmd_setup_github "$@" ;;
     setup-webhook) shift; cmd_setup_webhook "$@" ;;
