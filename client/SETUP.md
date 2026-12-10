@@ -123,6 +123,83 @@ warrant release-notes --since v0.1.0           # since specific tag
 warrant release-notes -o RELEASE.md            # write to file
 ```
 
+## The Work Queue (requires server)
+
+One queue for the fleet: which tasks are open, in what order, and who holds
+each. The server keeps the order and the claim (backlog-server, CL-9); the
+open tasks come from the committed task files in every repository.
+
+### Find and take the next task
+
+```bash
+warrant next                 # the top tasks this environment may pick
+warrant next --repo R        # only repository R
+warrant next --claim         # take the top task of this repository and start it
+warrant queue                # the whole queue, with holders
+warrant task list --all-repos --repo R
+```
+
+Order: Erik's next list, then priority (high, medium, low, unknown), then age.
+`warrant next` lists a task only when it is `open`, nobody holds it, and the
+ownership map says this environment may work on its project: an active
+project the environment owns, on a host it runs on. Projects reached as
+`ssh-owner` need `--include-ssh`. The environment is `GDS_AGENT_ID`.
+
+Without an ownership map for the session, the scope is the current
+repository. An ownership copy older than one hour that cannot be refreshed
+still displays and blocks picking. Nothing is claimed from a stale task list.
+
+### The claim
+
+`warrant task start` takes a lease on the server before it touches the task
+file or creates the branch. `review`, `done`, `block` and `warrant merge`
+release it. The lease owner is the session's Post address
+(`gds-post whoami`), or `user@host` where Post is absent. The lease is keyed
+by the repository name and the task id, and records the commit the task was
+read at.
+
+- Held by another session: `task start` stops and names the holder.
+- Server not reached, or no token: `task start` says that no lease was taken
+  and stops. `--unleased` continues without one, visibly.
+- A lease that has run past its time still blocks other sessions. Its owner
+  comes back to it (`warrant lease renew ID`) or releases it. Someone else
+  removes it only with a recorded reason:
+  `warrant lease clear ID --kind reconciled|override --reason TEXT`.
+- A claim is a coordination mark. It grants no approval to merge or deploy.
+
+```bash
+warrant lease status          # this repository's leases
+warrant lease list            # every lease
+warrant lease renew --mine    # renew all leases of this session (for hooks)
+warrant lease release --mine
+```
+
+The default lease lasts 8 hours. Commands that touch a held task renew it.
+After a claim or a release the client sets or clears the Post doing line
+(`gds-post doing`), best effort.
+
+### The next list
+
+```bash
+warrant queue next                      # show it
+warrant queue next add W-12 --first     # this repository's W-12 goes first
+warrant queue next add W-12 --repo warrant
+warrant queue next remove W-12
+warrant queue next clear
+```
+
+Each change replaces the list with a version check. If someone else changed
+it in between, nothing is written and the command says so.
+
+### Check a repository against the ownership map
+
+```bash
+warrant doctor
+```
+
+Prints the project's owner, whether this environment may pick its tasks, and
+any drift between the repository's prefix or server and the map.
+
 ## Server Setup (optional)
 
 Only needed for ID allocation, status CAS, leases, or the compliance hash chain.
