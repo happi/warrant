@@ -394,6 +394,686 @@ find_task_file() {
 
 # Commands
 
+# ---------------------------------------------------------------------------
+# W-1347: the fleet work queue. Leases on backlog-server (CL-9) are the single
+# "being worked on" mark; the Post doing line is derived from them. A lease is
+# a coordination mark: it grants no approval to merge or deploy.
+# ---------------------------------------------------------------------------
+
+QUEUE_TIMEOUT="${WARRANT_QUEUE_TIMEOUT:-8}"      # seconds, every queue/lease call
+LEASE_RENEW_TIMEOUT=3                            # best-effort renewals fail open
+OWNERSHIP_MAX_AGE=3600                           # a cache older than this blocks picking
+QUEUE_HTTP_CODE=""
+QUEUE_HTTP_BODY=""
+
+# Server url and org also come from the per-user file the container
+# entrypoint writes, so the queue can be read outside a repository.
+load_user_server() {
+    local f="${XDG_CONFIG_HOME:-$HOME/.config}/warrant/server"
+    [[ -f "$f" ]] || return 0
+    local url org env
+    url=$(grep '^url=' "$f" 2>/dev/null | head -1 | cut -d= -f2- || true)
+    org=$(grep '^org=' "$f" 2>/dev/null | head -1 | cut -d= -f2- || true)
+    env=$(grep '^environment=' "$f" 2>/dev/null | head -1 | cut -d= -f2- || true)
+    if [[ -n "$url" ]]; then WARRANT_URL="${WARRANT_URL:-$url}"; fi
+    if [[ -n "$org" ]]; then WARRANT_ORG="${WARRANT_ORG:-$org}"; fi
+    if [[ -n "$env" ]]; then WARRANT_ENVIRONMENT="${WARRANT_ENVIRONMENT:-$env}"; fi
+}
+
+queue_configured() {
+    load_user_server
+    [[ -n "${WARRANT_URL:-}" && -n "${WARRANT_ORG:-}" ]]
+}
+
+# The project key: the repository name, never server.project. Read from the
+# canonical remote so a worktree or a renamed directory gives the same key.
+project_key() {
+    if [[ -n "${WARRANT_REPOSITORY:-}" ]]; then
+        echo "${WARRANT_REPOSITORY%.git}"; return 0
+    fi
+    local url="" remote
+    for remote in nas origin; do
+        url=$(git remote get-url "$remote" 2>/dev/null || true)
+        [[ -n "$url" ]] && break
+    done
+    if [[ -z "$url" ]]; then
+        local common
+        common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+        [[ -n "$common" ]] || return 1
+        url="$(dirname "$common")"
+    fi
+    url="${url%/}"; url="${url##*/}"; url="${url##*:}"
+    echo "${url%.git}"
+}
+
+# The lease owner: this session's Post address, else user@host.
+lease_owner() {
+    if [[ -n "${WARRANT_OWNER:-}" ]]; then echo "$WARRANT_OWNER"; return 0; fi
+    local who=""
+    if command -v gds-post >/dev/null 2>&1; then
+        who=$(timeout 3 gds-post whoami 2>/dev/null | head -1 | awk '{print $1}' || true)
+    fi
+    if [[ "$who" == */* ]]; then echo "$who"; else echo "$(whoami)@$(hostname -s 2>/dev/null || hostname)"; fi
+}
+
+json_str() { python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+# queue_http METHOD PATH [BODY] [TIMEOUT]: sets QUEUE_HTTP_CODE and
+# QUEUE_HTTP_BODY. Code 000 means the server was not reached. The token goes
+# to curl through a file descriptor, never through argv or any output.
+queue_http() {
+    local method="$1" path="$2" body="${3:-}" timeout="${4:-$QUEUE_TIMEOUT}"
+    local out
+    local -a args=(-s -m "$timeout" -X "$method" -w '\n%{http_code}' -H 'Content-Type: application/json')
+    [[ -n "$body" ]] && args+=(--data-binary "$body")
+    if [[ -n "${WARRANT_TOKEN:-}" ]]; then
+        out=$(curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$WARRANT_TOKEN") "${WARRANT_URL}${path}" 2>/dev/null) || true
+    else
+        out=$(curl "${args[@]}" "${WARRANT_URL}${path}" 2>/dev/null) || true
+    fi
+    QUEUE_HTTP_CODE="${out##*$'\n'}"
+    QUEUE_HTTP_BODY="${out%$'\n'*}"
+    [[ "$QUEUE_HTTP_CODE" =~ ^[0-9]{3}$ ]] || { QUEUE_HTTP_CODE="000"; QUEUE_HTTP_BODY=""; }
+}
+
+json_get() {  # json_get 'python expression over d' <<< json
+    python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    v = eval(sys.argv[1], {"d": d})
+    print("" if v is None else v)
+except Exception:
+    pass' "$1"
+}
+
+# lease_request ACTION PROJECT TASK-ID [OWNER] [TTL] [REVISION] [TIMEOUT]
+lease_request() {
+    local action="$1" project="$2" id="$3" owner="${4:-}" ttl="${5:-}" rev="${6:-}" timeout="${7:-$QUEUE_TIMEOUT}"
+    [[ -n "$owner" ]] || owner="$(lease_owner)"
+    local body
+    body="{\"org\":$(json_str "$WARRANT_ORG"),\"project\":$(json_str "$project"),\"task_id\":$(json_str "$id"),\"owner\":$(json_str "$owner")"
+    [[ -n "$ttl" ]] && body+=",\"ttl_seconds\":${ttl}"
+    [[ "$rev" =~ ^[a-f0-9]{40}$|^[a-f0-9]{64}$ ]] && body+=",\"revision\":\"${rev}\""
+    body+="}"
+    queue_http POST "/api/leases/${action}" "$body" "$timeout"
+}
+
+# Tell Post what this session holds, so the directory agrees with the lease.
+# Derived and best effort: a failure here never fails the command.
+post_doing_claim() {
+    local id="$1" title="$2"
+    command -v gds-post >/dev/null 2>&1 || return 0
+    timeout 3 gds-post doing "${id}: ${title}" >/dev/null 2>&1 || true
+}
+
+post_doing_release() {
+    local id="$1"
+    command -v gds-post >/dev/null 2>&1 || return 0
+    local current
+    current=$(timeout 3 gds-post doing 2>/dev/null || true)
+    if [[ "$current" == *"$id"* ]]; then
+        timeout 3 gds-post doing --clear >/dev/null 2>&1 || true
+    fi
+}
+
+# claim_task ID TITLE [REVISION] [ALLOW_UNLEASED]
+# 0: lease held by this session (or leases do not apply: no server at all).
+# 1: refused. Nothing is claimed silently.
+claim_task() {
+    local id="$1" title="$2" rev="${3:-}" unleased="${4:-false}"
+    if [[ -z "${WARRANT_URL:-}" ]]; then
+        echo "Note: no server configured for this repository, so no lease is taken." >&2
+        return 0
+    fi
+    local project
+    project="$(project_key)" || project=""
+    if [[ -z "${WARRANT_TOKEN:-}" || -z "${WARRANT_ORG:-}" || -z "$project" ]]; then
+        QUEUE_HTTP_CODE="000"
+    else
+        [[ -n "$rev" ]] || rev=$(git rev-parse HEAD 2>/dev/null || true)
+        lease_request acquire "$project" "$id" "" "" "$rev"
+    fi
+    case "$QUEUE_HTTP_CODE" in
+        200)
+            echo "Lease: ${project} ${id} held by $(json_get 'd["data"]["owner"]' <<<"$QUEUE_HTTP_BODY") until $(json_get 'd["data"]["expires_at"]' <<<"$QUEUE_HTTP_BODY")"
+            post_doing_claim "$id" "$title"
+            return 0 ;;
+        409)
+            local holder code
+            holder=$(json_get 'd["error"]["current_owner"]' <<<"$QUEUE_HTTP_BODY")
+            code=$(json_get 'd["error"]["code"]' <<<"$QUEUE_HTTP_BODY")
+            if [[ "$code" == "lease_expired_unreconciled" ]]; then
+                echo "Error: ${id} is under an expired lease of ${holder} that is not reconciled." >&2
+                echo "  Its owner releases it, or Erik clears it: warrant lease clear ${id} --kind override --reason TEXT" >&2
+            else
+                echo "Error: ${id} is being worked on by ${holder}." >&2
+            fi
+            return 1 ;;
+        *)
+            echo "No lease was taken for ${id}: the lease server did not accept the claim (HTTP ${QUEUE_HTTP_CODE})." >&2
+            if [[ "$unleased" == true ]]; then
+                echo "  Continuing unleased, as asked. Other sessions cannot see this claim." >&2
+                return 0
+            fi
+            echo "  To work without a lease, repeat with --unleased." >&2
+            return 1 ;;
+    esac
+}
+
+# Release after review, done or block. Best effort: the transition stands.
+release_task() {
+    local id="$1"
+    [[ -n "${WARRANT_URL:-}" && -n "${WARRANT_TOKEN:-}" && -n "${WARRANT_ORG:-}" ]] || return 0
+    local project
+    project="$(project_key)" || return 0
+    lease_request release "$project" "$id" "" "" "" "$QUEUE_TIMEOUT"
+    case "$QUEUE_HTTP_CODE" in
+        204) echo "Lease released: ${project} ${id}"; post_doing_release "$id" ;;
+        404) : ;;
+        403) echo "Note: the lease on ${id} belongs to another owner and was left in place." >&2 ;;
+        *)   echo "Note: the lease on ${id} was not released (HTTP ${QUEUE_HTTP_CODE}). Run: warrant lease release ${id}" >&2 ;;
+    esac
+    return 0
+}
+
+# Renew when a command touches a held task. Short timeout, fails open, silent.
+renew_task_quietly() {
+    local id="$1"
+    [[ -n "${WARRANT_URL:-}" && -n "${WARRANT_TOKEN:-}" && -n "${WARRANT_ORG:-}" ]] || return 0
+    local project
+    project="$(project_key 2>/dev/null)" || return 0
+    lease_request renew "$project" "$id" "" "" "" "$LEASE_RENEW_TIMEOUT" || true
+    return 0
+}
+
+# The environment this session works in (the ownership map's environment id).
+queue_environment() {
+    load_user_server
+    echo "${GDS_AGENT_ID:-${WARRANT_ENVIRONMENT:-}}"
+}
+
+# ownership_refresh ENV: keep ~/.cache/warrant/ownership-ENV.json current with
+# the ETag. Prints the cache file path and its age in seconds, or nothing when
+# there is no usable copy.
+ownership_refresh() {
+    local env="$1"
+    local dir="${WARRANT_CACHE_DIR:-$HOME/.cache/warrant}"
+    if ! { mkdir -p "$dir" 2>/dev/null && [[ -w "$dir" ]]; }; then
+        # Some containers ship a root-owned ~/.cache.
+        dir="${TMPDIR:-/tmp}/warrant-cache-$(id -u)"
+        mkdir -p -m 700 "$dir" 2>/dev/null || return 0
+        [[ -O "$dir" ]] || return 0
+    fi
+    local file="$dir/ownership-${env}.json" etag_file="$dir/ownership-${env}.etag" stamp="$dir/ownership-${env}.checked"
+    local -a args=(-s -m "$QUEUE_TIMEOUT" -o "$file.new" -D "$file.hdr" -w '%{http_code}')
+    [[ -f "$file" && -f "$etag_file" ]] && args+=(-H "If-None-Match: $(cat "$etag_file")")
+    local code
+    code=$(curl "${args[@]}" "${WARRANT_URL}/api/ownership?environment=${env}" 2>/dev/null) || code="000"
+    case "$code" in
+        200)
+            if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))["projects"]' "$file.new" 2>/dev/null; then
+                mv "$file.new" "$file"
+                grep -i '^etag:' "$file.hdr" 2>/dev/null | head -1 | sed 's/^[^:]*: *//' | tr -d '\r' > "$etag_file"
+                date +%s > "$stamp"
+            fi ;;
+        304) date +%s > "$stamp" ;;
+        404) rm -f "$file" "$etag_file" "$stamp"
+             echo "Error: the ownership map has no environment '${env}'." >&2 ;;
+    esac
+    rm -f "$file.new" "$file.hdr"
+    [[ -f "$file" && -f "$stamp" ]] || return 0
+    echo "$file $(( $(date +%s) - $(cat "$stamp") ))"
+}
+
+# The queue as text. Reads the queue JSON on stdin. Arguments:
+#   MODE (pick|all) OWNERSHIP_FILE|- INCLUDE_SSH ONLY_PROJECT|- LIMIT ENV
+# pick prints "project<TAB>task_id<TAB>revision<TAB>title" lines for tasks
+# this environment may pick, in queue order. all prints a table.
+queue_view() {
+    python3 -I -c '
+import json, sys
+mode, own_file, include_ssh, only, limit, env = sys.argv[1:7]
+q = json.load(sys.stdin)
+allowed = None
+if own_file != "-":
+    doc = json.load(open(own_file))
+    via = doc.get("filter", {}).get("via", {})
+    agent_work = doc.get("environments", {}).get(env, {}).get("agent_work", False)
+    allowed = {}
+    for key, p in doc.get("projects", {}).items():
+        v = via.get(key)
+        if v is None or v == "read-only" or not agent_work:
+            continue
+        if p.get("status") != "active":
+            continue
+        hosts = [h.get("host") for h in p.get("hosts", []) if isinstance(h, dict)]
+        if hosts and env not in hosts:
+            continue
+        if v == "ssh-owner" and include_ssh != "true":
+            continue
+        allowed[key] = v
+rows = []
+for e in q.get("entries", []):
+    if only != "-" and e["project"] != only:
+        continue
+    if mode == "pick":
+        if not e.get("pickable"):
+            continue
+        if allowed is not None and e["project"] not in allowed:
+            continue
+    rows.append(e)
+rows = rows[: int(limit)]
+clean = lambda s: " ".join(str(s or "").split())
+if mode == "pick":
+    for e in rows:
+        print("\t".join([e["project"], e["task_id"], e.get("revision") or "", clean(e.get("title"))]))
+else:
+    for e in rows:
+        lease = e.get("lease")
+        if lease:
+            holder = lease["owner"] + (" (expired)" if lease.get("state") == "expired" else "")
+        elif e.get("unheld"):
+            holder = "(nobody)"
+        else:
+            holder = "-"
+        mark = "next" if e.get("next_position") else ""
+        print("%4d %-4s %-24s %-12s %-12s %-8s %-28s %s" % (
+            e["rank"], mark, e["project"][:24], e["task_id"], e["status"], e["priority"],
+            holder[:28], clean(e.get("title"))[:70]))
+' "$@"
+}
+
+# Read the queue into QUEUE_HTTP_BODY and say what its input was.
+queue_fetch() {
+    local query="${1:-}"
+    queue_http GET "/api/queue/${WARRANT_ORG}${query}" "" 30
+    if [[ "$QUEUE_HTTP_CODE" != 200 ]]; then
+        echo "Error: the queue could not be read (HTTP ${QUEUE_HTTP_CODE})." >&2
+        [[ "$QUEUE_HTTP_CODE" == 503 ]] && echo "  The open-task list behind it is unavailable. This is not an empty queue." >&2
+        return 1
+    fi
+    QUEUE_SOURCE_STATE=$(json_get 'd["source"]["state"]' <<<"$QUEUE_HTTP_BODY")
+    local note
+    note=$(json_get '"; ".join(filter(None, [
+        ("source " + d["source"]["state"] + ", " + str(d["source"]["age_seconds"]) + " s old") if d["source"]["state"] != "fresh" else "",
+        ("not read cleanly: " + ", ".join(r["repository"] + (" (duplicate ids)" if r.get("conflicts") else " (" + r["state"] + ")") for r in d["source"]["repositories"])) if d["source"]["repositories"] else "",
+        "list truncated" if d.get("truncated") or d["source"].get("truncated") else ""]))' <<<"$QUEUE_HTTP_BODY")
+    [[ -n "$note" ]] && echo "Note: ${note}" >&2
+    return 0
+}
+
+cmd_next() {
+    local claim=false include_ssh=false repo="" limit=5
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --claim) claim=true; shift ;;
+            --include-ssh) include_ssh=true; shift ;;
+            --repo) repo="${2:?--repo needs a repository}"; repo="${repo%.git}"; shift 2 ;;
+            -n) limit="${2:?-n needs a number}"; shift 2 ;;
+            -h|--help|help)
+                cat <<HELP
+Usage: warrant next [--repo R] [--claim] [--include-ssh] [-n N]
+
+Prints the top tasks this environment may pick from the fleet queue: open,
+not held by anyone, in a project the environment owns. Order: Erik's next
+list, then priority, then age.
+
+  --repo R        only tasks of repository R
+  --claim         take the lease on the top task of the current repository
+                  and start it (warrant task start)
+  --include-ssh   also projects this environment reaches as ssh-owner
+  -n N            how many to print (default 5)
+
+A claim is a coordination mark. It grants no approval to merge or deploy.
+HELP
+                return 0 ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+    [[ "$limit" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "Error: -n needs a number from 1 to 9999" >&2; exit 1; }
+    if ! queue_configured; then
+        echo "Error: no queue server. Set url and org in ~/.config/warrant/server or the repository config." >&2
+        exit 1
+    fi
+    local here=""
+    here="$(project_key 2>/dev/null)" || here=""
+    local env own_file="-" own_age=0
+    env="$(queue_environment)"
+    if [[ -n "$env" ]]; then
+        local got
+        got="$(ownership_refresh "$env")"
+        if [[ -n "$got" ]]; then
+            own_file="${got% *}"; own_age="${got##* }"
+        fi
+    fi
+    local can_pick=true
+    if [[ "$own_file" == "-" ]]; then
+        # No ownership map for this session: the scope is the current repository.
+        if [[ -z "$here" ]]; then
+            echo "Error: no ownership map for this environment (GDS_AGENT_ID is '${env}') and no current repository." >&2
+            exit 1
+        fi
+        if [[ -n "$repo" && "$repo" != "$here" ]]; then
+            echo "Error: without an ownership map, picking is limited to the current repository (${here})." >&2
+            exit 1
+        fi
+        repo="$here"
+        echo "Note: no ownership map for this environment; showing ${here} only." >&2
+    elif (( own_age > OWNERSHIP_MAX_AGE )); then
+        can_pick=false
+        echo "Note: the ownership map copy is $(( own_age / 60 )) min old and could not be refreshed. Display only; picking is blocked." >&2
+    fi
+    if [[ "$claim" == true ]]; then
+        if [[ -z "$here" || -z "${WARRANT_DIR:-}" ]]; then
+            echo "Error: --claim starts the task, so run it inside the repository whose task you want." >&2
+            exit 1
+        fi
+        if [[ -n "$repo" && "$repo" != "$here" ]]; then
+            echo "Error: --claim works on the current repository (${here}); cd to ${repo} to claim there." >&2
+            exit 1
+        fi
+        repo="$here"
+    fi
+    queue_fetch "" || exit 1
+    local picks
+    picks=$(queue_view pick "$own_file" "$include_ssh" "${repo:--}" "$limit" "$env" <<<"$QUEUE_HTTP_BODY")
+    if [[ -z "$picks" ]]; then
+        echo "Nothing to pick${repo:+ in ${repo}}."
+        return 0
+    fi
+    if [[ "$claim" != true ]]; then
+        printf '%-24s %-12s %s\n' "PROJECT" "TASK" "TITLE"
+        while IFS=$'\t' read -r p id _rev title; do
+            printf '%-24s %-12s %s\n' "$p" "$id" "$title"
+        done <<<"$picks"
+        return 0
+    fi
+    if [[ "$can_pick" != true ]]; then
+        echo "Error: picking is blocked until the ownership map can be read again." >&2
+        exit 1
+    fi
+    if [[ "$QUEUE_SOURCE_STATE" != "fresh" ]]; then
+        echo "Error: the queue is built from a stale task list; nothing is claimed from it." >&2
+        exit 1
+    fi
+    local p id rev title file status
+    while IFS=$'\t' read -r p id rev title; do
+        file="$(find_task_file "$id" 2>/dev/null)" || file=""
+        if [[ -z "$file" || ! -f "$file" ]]; then
+            echo "Skipping ${id}: no task file in this checkout. Pull first." >&2
+            continue
+        fi
+        status="$(display_to_internal_status "$(read_frontmatter "$file" "status")")"
+        if [[ "$status" != "open" ]]; then
+            echo "Skipping ${id}: its status here is ${status}." >&2
+            continue
+        fi
+        # Another session may win the lease; then the next task is tried.
+        if ( cmd_task start "$id" --revision "$rev" ); then
+            return 0
+        fi
+    done <<<"$picks"
+    echo "Nothing was claimed." >&2
+    exit 1
+}
+
+cmd_queue() {
+    local sub="${1:-show}"
+    shift || true
+    if ! queue_configured; then
+        echo "Error: no queue server. Set url and org in ~/.config/warrant/server or the repository config." >&2
+        exit 1
+    fi
+    case "$sub" in
+        show)
+            local repo="-" limit=50
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --repo) repo="${2:?--repo needs a repository}"; repo="${repo%.git}"; shift 2 ;;
+                    -n) limit="${2:?-n needs a number}"; shift 2 ;;
+                    --all) limit=5000; shift ;;
+                    *) echo "Unknown option: $1" >&2; exit 1 ;;
+                esac
+            done
+            queue_fetch "" || exit 1
+            printf '%4s %-4s %-24s %-12s %-12s %-8s %-28s %s\n' "RANK" "" "PROJECT" "TASK" "STATUS" "PRIORITY" "HOLDER" "TITLE"
+            queue_view all - false "$repo" "$limit" "" <<<"$QUEUE_HTTP_BODY"
+            ;;
+        next)
+            cmd_queue_next "$@" ;;
+        help|-h|--help|*)
+            cat <<HELP
+Usage: warrant queue [show] [--repo R] [-n N | --all]   the fleet queue with holders
+       warrant queue next                               show Erik's next list
+       warrant queue next add TASK-ID [--repo R] [--first]
+       warrant queue next remove TASK-ID [--repo R]
+       warrant queue next clear
+HELP
+            ;;
+    esac
+}
+
+# The next list is replaced as a whole with a version check, so two editors
+# cannot lose each other's change silently.
+cmd_queue_next() {
+    local action="${1:-show}"
+    shift || true
+    queue_http GET "/api/queue/${WARRANT_ORG}/next"
+    if [[ "$QUEUE_HTTP_CODE" != 200 ]]; then
+        echo "Error: the next list could not be read (HTTP ${QUEUE_HTTP_CODE})." >&2; exit 1
+    fi
+    local current="$QUEUE_HTTP_BODY"
+    if [[ "$action" == show ]]; then
+        python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)["data"]
+print("Next list, version %s%s" % (d["version"], (", by %s at %s" % (d["updated_by"], d["updated_at"])) if d["updated_by"] else ""))
+for n, e in enumerate(d["entries"], 1):
+    print("%3d  %-24s %s" % (n, e["project"], e["task_id"]))
+if not d["entries"]:
+    print("  (empty)")' <<<"$current"
+        return 0
+    fi
+    local id="" repo="" first=false
+    case "$action" in
+        add|remove) id="${1:?Usage: warrant queue next ${action} TASK-ID [--repo R]}"; shift ;;
+        clear) : ;;
+        *) echo "Unknown: warrant queue next ${action}" >&2; exit 1 ;;
+    esac
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --repo) repo="${2:?--repo needs a repository}"; repo="${repo%.git}"; shift 2 ;;
+            --first) first=true; shift ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+    if [[ "$action" != clear && -z "$repo" ]]; then
+        repo="$(project_key 2>/dev/null)" || repo=""
+        [[ -n "$repo" ]] || { echo "Error: name the repository with --repo." >&2; exit 1; }
+    fi
+    if [[ -z "${WARRANT_TOKEN:-}" ]]; then
+        echo "Error: changing the next list needs WARRANT_TOKEN." >&2; exit 1
+    fi
+    local body
+    body=$(python3 -I -c '
+import json, sys
+action, repo, task, first, actor = sys.argv[1:6]
+d = json.load(sys.stdin)["data"]
+entries = [e for e in d["entries"] if not (e["project"] == repo and e["task_id"] == task)]
+if action == "clear":
+    entries = []
+elif action == "add":
+    item = {"project": repo, "task_id": task}
+    entries = [item] + entries if first == "true" else entries + [item]
+print(json.dumps({"expected_version": d["version"], "actor": actor, "entries": entries}))
+' "$action" "$repo" "$id" "$first" "$(lease_owner)" <<<"$current")
+    queue_http PUT "/api/queue/${WARRANT_ORG}/next" "$body"
+    case "$QUEUE_HTTP_CODE" in
+        200) echo "Next list is now version $(json_get 'd["data"]["version"]' <<<"$QUEUE_HTTP_BODY") ($(json_get 'len(d["data"]["entries"])' <<<"$QUEUE_HTTP_BODY") entries)." ;;
+        409) echo "Error: the next list changed while you edited it. Nothing was written; run the command again." >&2; exit 1 ;;
+        *)   echo "Error: the next list was not changed (HTTP ${QUEUE_HTTP_CODE}): $(json_get 'd["error"]["message"]' <<<"$QUEUE_HTTP_BODY")" >&2; exit 1 ;;
+    esac
+}
+
+# Compare this repository's warrant setup with the fleet ownership map.
+cmd_doctor() {
+    if ! queue_configured; then
+        echo "Error: no server. Set url and org in ~/.config/warrant/server or the repository config." >&2
+        exit 1
+    fi
+    local project env
+    project="$(project_key)" || { echo "Error: not in a repository." >&2; exit 1; }
+    env="$(queue_environment)"
+    local out code
+    out=$(curl -s -m "$QUEUE_TIMEOUT" -w '\n%{http_code}' "${WARRANT_URL}/api/ownership/${project}${env:+?for=${env}}" 2>/dev/null) || true
+    code="${out##*$'\n'}"
+    case "$code" in
+        200) : ;;
+        404) echo "drift: the ownership map has no project '${project}' (or no environment '${env}')."; exit 1 ;;
+        *)   echo "Error: the ownership map could not be read (HTTP ${code:-000})." >&2; exit 1 ;;
+    esac
+    local config_url=""
+    if [[ -n "${WARRANT_DIR:-}" ]]; then
+        local cf="${WARRANT_DIR}/config.yaml"
+        [[ -f "$cf" ]] || cf="${WARRANT_DIR}/config.yml"
+        config_url=$(grep "^  url:" "$cf" 2>/dev/null | sed 's/  url: *//' | tr -d "'\"" || true)
+    fi
+    python3 -I -c '
+import json, sys
+project, env, prefix, url, org, owner = sys.argv[1:7]
+d = json.load(sys.stdin)
+p = d["project"]; w = p.get("warrant") or {}
+print("project      %s (map revision %s)" % (project, d["revision"]))
+print("owner        %s, status %s" % (p.get("owner"), p.get("status")))
+f = d.get("for")
+if f:
+    print("this session %s: via %s, can pick: %s" % (env, f["via"], "yes" if f["can_pick"] else "no"))
+print("lease owner  %s" % owner)
+drift = []
+if w.get("prefix") and prefix and w["prefix"] != prefix:
+    drift.append("prefix is %s here, %s in the map" % (prefix, w["prefix"]))
+if w.get("mode") == "server":
+    if not url:
+        drift.append("the map says IDs come from the server; this repository config has no server block")
+    elif w.get("server") and w["server"].rstrip("/") != url.rstrip("/"):
+        drift.append("server is %s here, %s in the map" % (url, w["server"]))
+    if w.get("org") and org and w["org"] != org:
+        drift.append("org is %s here, %s in the map" % (org, w["org"]))
+for line in drift:
+    print("drift: " + line)
+if not drift:
+    print("ok: prefix and server match the map")
+sys.exit(1 if drift else 0)
+' "$project" "$env" "${WARRANT_PREFIX:-}" "$config_url" "${WARRANT_ORG:-}" "$(lease_owner)" <<<"${out%$'\n'*}"
+}
+
+cmd_lease() {
+    local subcmd="${1:-help}"
+    shift || true
+    case "$subcmd" in
+        help|-h|--help)
+            cat <<HELP
+Usage: warrant lease acquire TASK-ID [OWNER] [TTL]
+       warrant lease renew   TASK-ID | --mine     renew one lease, or every lease this session holds
+       warrant lease release TASK-ID | --mine
+       warrant lease status  [TASK-ID]            this repository's leases, or one
+       warrant lease list                         every lease in the organization
+       warrant lease clear TASK-ID --kind reconciled|override --reason TEXT
+                                                  remove another owner's lease, audited
+
+The lease owner is this session's Post address. A lease is a coordination
+mark: it grants no approval to merge or deploy. An expired lease still blocks
+other owners until it is released or cleared.
+HELP
+            return 0 ;;
+    esac
+    if ! queue_configured; then
+        # Session hooks call renew/release --mine everywhere: fail open.
+        [[ "${1:-}" == "--mine" ]] && return 0
+        echo "Error: Leases require a server. Configure the server block in the repository config." >&2
+        exit 1
+    fi
+    case "$subcmd" in
+        list|status)
+            local id="${1:-}" path="/api/leases/${WARRANT_ORG}" project=""
+            if [[ "$subcmd" == status ]]; then
+                project="$(project_key)" || { echo "Error: not in a repository." >&2; exit 1; }
+                path+="/${project}"
+            fi
+            queue_http GET "$path"
+            [[ "$QUEUE_HTTP_CODE" == 200 ]] || { echo "Error: leases could not be read (HTTP ${QUEUE_HTTP_CODE})." >&2; exit 1; }
+            python3 -I -c '
+import json, sys
+only = sys.argv[1]
+rows = [l for l in json.load(sys.stdin)["data"] if not only or l["task_id"] == only]
+for l in rows:
+    print("%-24s %-12s %-8s %-30s until %s" % (l["project"], l["task_id"], l["state"], l["owner"], l["expires_at"]))
+if not rows:
+    print("No lease.")' "$id" <<<"$QUEUE_HTTP_BODY"
+            return 0 ;;
+    esac
+    if [[ -z "${WARRANT_TOKEN:-}" ]]; then
+        [[ "${1:-}" == "--mine" ]] && return 0
+        echo "Error: changing a lease needs WARRANT_TOKEN." >&2; exit 1
+    fi
+    local id="${1:?Usage: warrant lease $subcmd TASK-ID}"
+    shift || true
+    if [[ "$id" == "--mine" ]]; then
+        [[ "$subcmd" == renew || "$subcmd" == release ]] || { echo "Error: --mine goes with renew or release." >&2; exit 1; }
+        local me
+        me="$(lease_owner)"
+        queue_http GET "/api/leases/${WARRANT_ORG}" "" "$LEASE_RENEW_TIMEOUT"
+        [[ "$QUEUE_HTTP_CODE" == 200 ]] || return 0      # hooks call this: fail open
+        local mine
+        mine=$(python3 -I -c '
+import json, sys
+for l in json.load(sys.stdin)["data"]:
+    if l["owner"] == sys.argv[1]:
+        print(l["project"] + "\t" + l["task_id"])' "$me" <<<"$QUEUE_HTTP_BODY" 2>/dev/null || true)
+        [[ -n "$mine" ]] || return 0
+        local p t
+        while IFS=$'\t' read -r p t; do
+            lease_request "$subcmd" "$p" "$t" "$me" "" "" "$LEASE_RENEW_TIMEOUT"
+            case "$QUEUE_HTTP_CODE" in
+                200) echo "Lease renewed: ${p} ${t}" ;;
+                204) echo "Lease released: ${p} ${t}"; post_doing_release "$t" ;;
+            esac
+        done <<<"$mine"
+        return 0
+    fi
+    local project
+    project="$(project_key)" || { echo "Error: not in a repository." >&2; exit 1; }
+    case "$subcmd" in
+        acquire)
+            lease_request acquire "$project" "$id" "${1:-}" "${2:-}" "$(git rev-parse HEAD 2>/dev/null || true)" ;;
+        renew)
+            lease_request renew "$project" "$id" "${1:-}" "${2:-}" ;;
+        release)
+            lease_request release "$project" "$id" "${1:-}" ;;
+        clear)
+            local kind="" reason=""
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --kind) kind="${2:-}"; shift 2 ;;
+                    --reason) reason="${2:-}"; shift 2 ;;
+                    *) echo "Unknown option: $1" >&2; exit 1 ;;
+                esac
+            done
+            [[ "$kind" == reconciled || "$kind" == override ]] || { echo "Error: --kind is reconciled or override." >&2; exit 1; }
+            [[ -n "$reason" ]] || { echo "Error: --reason TEXT is required and recorded." >&2; exit 1; }
+            queue_http POST "/api/leases/clear" "{\"org\":$(json_str "$WARRANT_ORG"),\"project\":$(json_str "$project"),\"task_id\":$(json_str "$id"),\"kind\":\"${kind}\",\"actor\":$(json_str "$(lease_owner)"),\"reason\":$(json_str "$reason")}" ;;
+        *)
+            echo "Unknown: warrant lease $subcmd (try: warrant lease help)" >&2; exit 1 ;;
+    esac
+    case "$QUEUE_HTTP_CODE" in
+        200) echo "Lease: ${project} ${id} held by $(json_get 'd["data"]["owner"]' <<<"$QUEUE_HTTP_BODY") until $(json_get 'd["data"]["expires_at"]' <<<"$QUEUE_HTTP_BODY")" ;;
+        204) echo "Lease removed: ${project} ${id}" ;;
+        000) echo "Error: the lease server was not reached." >&2; exit 1 ;;
+        *)   echo "Error (HTTP ${QUEUE_HTTP_CODE}): $(json_get 'd["error"]["message"]' <<<"$QUEUE_HTTP_BODY") $(json_get '"holder: " + d["error"]["current_owner"] if "current_owner" in d["error"] else ""' <<<"$QUEUE_HTTP_BODY")" >&2; exit 1 ;;
+    esac
+}
+
 cmd_task() {
     local subcmd="${1:-help}"
     shift || true
@@ -526,11 +1206,17 @@ HELP
                 echo "Task $id not found" >&2; exit 1
             fi
             cat "$file"
+            renew_task_quietly "$id"
             ;;
 
         list)
             if [[ -z "${TASKS_DIR:-}" ]]; then
                 echo "No tasks directory found" >&2; exit 1
+            fi
+            if [[ "${1:-}" == "--all-repos" ]]; then
+                shift
+                cmd_queue show "$@"
+                return 0
             fi
             local filter_status="" filter_label=""
             while [[ $# -gt 0 ]]; do
@@ -564,12 +1250,24 @@ HELP
             ;;
 
         start)
-            local id="${1:?Usage: warrant task start TASK-ID}"
+            local id="${1:?Usage: warrant task start TASK-ID [--unleased]}"
+            shift
+            local unleased=false claim_rev=""
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --unleased) unleased=true; shift ;;
+                    --revision) claim_rev="${2:-}"; shift 2 ;;
+                    *) echo "Unknown option: $1" >&2; exit 1 ;;
+                esac
+            done
             local file
             file="$(find_task_file "$id")" || { echo "Task $id not found" >&2; exit 1; }
             if [[ ! -f "$file" ]]; then
                 echo "Task $id not found" >&2; exit 1
             fi
+            # W-1347: the lease comes first. Held by another owner: stop here,
+            # before the task file or a branch changes.
+            claim_task "$id" "$(read_frontmatter "$file" "title" | tr -d '"')" "$claim_rev" "$unleased" || exit 1
             if [[ "$BACKLOG_MODE" == true ]]; then
                 update_frontmatter "$file" "status" "In Progress"
             else
@@ -597,6 +1295,7 @@ HELP
                 update_frontmatter "$file" "status" "in_review"
             fi
             echo "$id: in_progress > in_review"
+            release_task "$id"
             ;;
 
         done)
@@ -609,6 +1308,7 @@ HELP
                 update_frontmatter "$file" "status" "done"
             fi
             echo "$id: > done"
+            release_task "$id"
             ;;
 
         block)
@@ -621,6 +1321,7 @@ HELP
                 update_frontmatter "$file" "status" "blocked"
             fi
             echo "$id: > blocked"
+            release_task "$id"
             ;;
 
         archive)
@@ -656,10 +1357,11 @@ Commands:
   create TITLE [--intent TEXT] [--priority P] [--labels l1,l2] [--decision TEXT] [--criteria TEXT] [--project ID]
   get TASK-ID
   list [--status S] [--label L]
-  start TASK-ID          (open > in_progress, creates branch)
-  review TASK-ID         (in_progress > in_review)
-  done TASK-ID           (in_review > done)
-  block TASK-ID          (any > blocked)
+  list --all-repos [--repo R] [-n N | --all]   the fleet queue with holders
+  start TASK-ID [--unleased]   (open > in_progress, takes the lease, creates branch)
+  review TASK-ID         (in_progress > in_review, releases the lease)
+  done TASK-ID           (in_review > done, releases the lease)
+  block TASK-ID          (any > blocked, releases the lease)
   archive TASK-ID        (move done/cancelled task to completed_dir)
 HELP
             ;;
@@ -713,39 +1415,6 @@ cmd_trace() {
         local rel_path="${file#$repo_root/}"
         git log --format="    %ai  %an  %s" -- "$rel_path" 2>/dev/null
     fi
-}
-
-cmd_lease() {
-    local subcmd="${1:?Usage: warrant lease <acquire|release> TASK-ID [OWNER] [TTL]}"
-    local id="${2:?Usage: warrant lease $subcmd TASK-ID}"
-    local owner="${3:-$(whoami)}"
-
-    if ! has_server; then
-        echo "Error: Leases require a server. Configure WARRANT_URL in .warrant/.env" >&2
-        exit 1
-    fi
-
-    case "$subcmd" in
-        acquire)
-            local ttl="${4:-3600}"
-            curl -s -X POST "${WARRANT_URL}/api/leases/acquire" \
-                -H "Authorization: Bearer ${WARRANT_TOKEN}" \
-                -H "Content-Type: application/json" \
-                -d "{\"org\":\"${WARRANT_ORG}\",\"project\":\"${WARRANT_PROJECT}\",\"task_id\":\"$id\",\"owner\":\"$owner\",\"ttl_seconds\":$ttl}"
-            echo ""
-            ;;
-        release)
-            curl -s -X POST "${WARRANT_URL}/api/leases/release" \
-                -H "Authorization: Bearer ${WARRANT_TOKEN}" \
-                -H "Content-Type: application/json" \
-                -d "{\"org\":\"${WARRANT_ORG}\",\"project\":\"${WARRANT_PROJECT}\",\"task_id\":\"$id\",\"owner\":\"$owner\"}"
-            echo "Lease released"
-            ;;
-        *)
-            echo "Usage: warrant lease <acquire|release> TASK-ID [OWNER] [TTL]" >&2
-            exit 1
-            ;;
-    esac
 }
 
 cmd_hooks() {
@@ -1666,6 +2335,9 @@ cmd_merge() {
         fi
     fi
 
+    # W-1347: the work has landed, so the claim ends.
+    release_task "$task_id"
+
     # Record to hash chain (if server configured)
     if has_server && [[ -n "${WARRANT_ORG:-}" && -n "${WARRANT_PROJECT:-}" ]]; then
         local sha
@@ -1707,6 +2379,9 @@ case "${1:-help}" in
     blame)   shift; cmd_blame "$@" ;;
     trace)   shift; cmd_trace "$@" ;;
     lease)   shift; cmd_lease "$@" ;;
+    next)    shift; cmd_next "$@" ;;
+    queue)   shift; cmd_queue "$@" ;;
+    doctor)  shift; cmd_doctor "$@" ;;
     record)  shift; cmd_record "$@" ;;
     verify)  shift; cmd_verify "$@" ;;
     init)    shift; cmd_init "$@" ;;
@@ -1730,7 +2405,10 @@ Commands:
   blame [FILE|DIR]           Warrant coverage per line (default: whole repo)
   trace TASK-ID              Show full traceability for a task
   board                      Open Kanban board (browser or terminal)
-  lease                      Acquire or release a task lease (requires server)
+  next [--claim]             The next task this environment may pick; --claim takes it
+  queue                      The fleet queue with holders, and Erik's next list
+  doctor                     Compare this repository's prefix and server with the ownership map
+  lease                      Acquire, renew, release, list or clear task leases (requires server)
   record [N]                 Record last N commits to compliance hash chain (default: 10)
   verify                     Verify repo integrity against server hash chain
   release-notes              Generate release notes from warrants since last tag
@@ -1745,6 +2423,9 @@ Examples:
   warrant init --backlog
   warrant task create "Fix login bug" --intent "Users can't log in" --priority high
   warrant task start W-1
+  warrant next                 # what may I pick, in order
+  warrant next --claim         # take the top task of this repository and start it
+  warrant queue next add W-1 --first   # put a task first on the next list
   warrant task archive W-1
   warrant merge task/W-1-fix  # merge with warranted merge commit
   warrant why abc123          # why does this commit exist?
