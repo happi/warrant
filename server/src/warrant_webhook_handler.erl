@@ -6,6 +6,10 @@
 
 -export([init/2]).
 
+-ifdef(TEST).
+-export([handle_event/4]).
+-endif.
+
 init(Req0, State) ->
     case cowboy_req:method(Req0) of
         <<"POST">> ->
@@ -113,13 +117,9 @@ handle_event(<<"push">>, Payload, OrgId, ProjectId) ->
                     [P | _] -> P
                 end,
                 %% Record to hash chain
-                ledger_db:exec(
-                    <<"INSERT INTO hash_chain (org, project, commit_sha, parent_sha, summary, actor, timestamp, prev_chain_hash, chain_hash)
-                       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                              COALESCE((SELECT chain_hash FROM hash_chain WHERE org = ?1 AND project = ?2 ORDER BY seq DESC LIMIT 1), ''),
-                              ''">>,
-                    [org_slug(OrgId), project_slug(ProjectId), Sha, ParentSha,
-                     truncate(Message, 200), Author, Timestamp]),
+                {ok, _} = ledger_db:append_hash(
+                    org_slug(OrgId), project_slug(ProjectId), Sha, ParentSha,
+                    truncate(Message, 200), Author, Timestamp),
                 %% Link commits to task IDs found in message
                 TaskIds = extract_task_ids(Message),
                 lists:foreach(fun(TaskId) ->

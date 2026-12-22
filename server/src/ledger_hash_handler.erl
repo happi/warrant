@@ -15,6 +15,10 @@
 
 -export([init/2]).
 
+-ifdef(TEST).
+-export([verify_chain/1]).
+-endif.
+
 init(Req0, #{action := Action} = State) ->
     case cowboy_req:method(Req0) of
         <<"OPTIONS">> ->
@@ -99,38 +103,8 @@ handle(_, _, Req0, State) ->
 %%% Internal
 
 append_to_chain(Org, Proj, CommitSha, ParentSha, Summary, Actor, Ts, Req, State) ->
-    %% Get the previous chain hash (last entry for this org/project)
-    PrevChainHash = case ledger_db:one(
-        <<"SELECT chain_hash FROM hash_chain
-           WHERE org = ?1 AND project = ?2
-           ORDER BY seq DESC LIMIT 1">>,
-        [Org, Proj]
-    ) of
-        {ok, {Hash}} -> Hash;
-        {error, not_found} -> <<"genesis">>
-    end,
-
-    %% Compute the new chain hash: SHA-256(prev_chain_hash | commit_sha | timestamp)
-    ChainInput = <<PrevChainHash/binary, "|", CommitSha/binary, "|", Ts/binary>>,
-    ChainHash = string:lowercase(binary:encode_hex(crypto:hash(sha256, ChainInput))),
-
-    ok = ledger_db:exec(
-        <<"INSERT INTO hash_chain
-           (org, project, commit_sha, parent_sha, summary, actor, timestamp,
-            prev_chain_hash, chain_hash)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)">>,
-        [Org, Proj, CommitSha, ParentSha, Summary, Actor, Ts,
-         PrevChainHash, ChainHash]
-    ),
-
-    %% Get the seq of the just-inserted row
-    [{Seq}] = ledger_db:q(<<"SELECT last_insert_rowid()">>, []),
-
-    ledger_util:json_reply(201, #{data => #{
-        seq => Seq,
-        chain_hash => ChainHash,
-        prev_chain_hash => PrevChainHash
-    }}, Req, State).
+    {ok, Receipt} = ledger_db:append_hash(Org, Proj, CommitSha, ParentSha, Summary, Actor, Ts),
+    ledger_util:json_reply(201, #{data => Receipt}, Req, State).
 
 verify_chain(Rows) ->
     verify_chain(Rows, <<"genesis">>, 0).
