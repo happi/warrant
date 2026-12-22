@@ -9,7 +9,7 @@
 %% q/2,3    — query SQL, returns list of row tuples
 %% one/2,3  — query SQL, returns {ok, Row} or {error, not_found}
 
--export([start_link/1]).
+-export([start_link/1, append_hash/7]).
 -export([exec/1, exec/2, q/2, q/3, one/2, one/3]).
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
 
@@ -32,6 +32,10 @@ one(SQL, Params) -> one(SQL, Params, infinity).
 one(SQL, Params, Timeout) ->
     gen_server:call(?MODULE, {one, SQL, Params}, Timeout).
 
+%% Keep the head lookup, insert and receipt in one call on the sole connection.
+append_hash(Org, Proj, Sha, Parent, Summary, Actor, Ts) when is_binary(Sha), is_binary(Ts) ->
+    gen_server:call(?MODULE, {append_hash, Org, Proj, Sha, Parent, Summary, Actor, Ts}).
+
 %%% gen_server callbacks
 
 init([DataDir]) ->
@@ -43,6 +47,30 @@ init([DataDir]) ->
     ok = run_migrations(Db),
     {ok, #state{db = Db}}.
 
+handle_call({append_hash, Org, Proj, Sha, Parent, Summary, Actor, Ts}, _From,
+            #state{db = Db} = State) ->
+    Head = esqlite3:q(Db, <<"SELECT chain_hash FROM hash_chain
+                            WHERE org = ?1 AND project = ?2 ORDER BY seq DESC LIMIT 1">>,
+                      [Org, Proj]),
+    Reply = case Head of
+        {error, _} = Error -> Error;
+        _ ->
+            Prev = case Head of
+                [] -> <<"genesis">>;
+                [[H]] -> H
+            end,
+            Input = <<Prev/binary, "|", Sha/binary, "|", Ts/binary>>,
+            Hash = string:lowercase(binary:encode_hex(crypto:hash(sha256, Input))),
+            case esqlite3:q(Db, <<"INSERT INTO hash_chain
+                    (org, project, commit_sha, parent_sha, summary, actor, timestamp,
+                     prev_chain_hash, chain_hash)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING seq">>,
+                    [Org, Proj, Sha, Parent, Summary, Actor, Ts, Prev, Hash]) of
+                [[Seq]] -> {ok, #{seq => Seq, chain_hash => Hash, prev_chain_hash => Prev}};
+                {error, _} = InsertError -> InsertError
+            end
+    end,
+    {reply, Reply, State};
 handle_call({exec, SQL, []}, _From, #state{db = Db} = State) ->
     Result = esqlite3:exec(Db, SQL),
     {reply, Result, State};
